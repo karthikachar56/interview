@@ -1,8 +1,10 @@
 const { MongoClient } = require('mongodb');
 const fs = require('fs');
 const path = require('path');
+require('dotenv').config();
+require('dotenv').config({ path: path.join(__dirname, '.env.local') });
 
-const MONGO_URI = process.env.MONGODB_URI || 'mongodb+srv://achark659_db_user:Xxol6UxZQILSZtrQ@cluster0.upn6f4k.mongodb.net/?appName=Cluster0';
+const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URI || 'mongodb://localhost:27017/ai_interview';
 const DB_NAME = 'ai_interview';
 
 async function clearData() {
