@@ -114,7 +114,7 @@
 
         <div class="form-group" id="groupPassword">
           <label>Password *</label>
-          <input type="password" id="password" required placeholder="••••••••" class="input-field">
+          <input type="password" id="password" required minlength="4" placeholder="••••••••" class="input-field">
         </div>
 
         <div id="registrationFields" style="display: none; flex-direction: column; gap: 1.25rem;">
@@ -166,6 +166,9 @@
   </div>
 
   <script>
+    // Clear any legacy plaintext password from localStorage
+    localStorage.removeItem('studentPassword');
+
     // Redirect to dashboard if student is already logged in
     const storedSrn = localStorage.getItem('studentSrn') || localStorage.getItem('studentUsn');
     if (storedSrn) {
@@ -249,11 +252,10 @@
           }
 
           const data = await res.json();
-          // Store details in localStorage
+          // Store non-sensitive profile metadata in localStorage (session auth is in HttpOnly cookie)
           localStorage.setItem('studentName', data.studentName);
           localStorage.setItem('studentSrn', data.srn);
           localStorage.setItem('studentUsn', data.srn);
-          localStorage.setItem('studentPassword', passwordVal);
           localStorage.setItem('studentCollege', data.college || '');
           localStorage.setItem('studentBranch', data.branch || '');
           localStorage.setItem('studentYear', data.year || '4th Year');
@@ -300,11 +302,10 @@
           }
 
           const data = await res.json();
-          // Store details in localStorage
+          // Store non-sensitive profile metadata in localStorage (session auth is in HttpOnly cookie)
           localStorage.setItem('studentName', nameVal);
           localStorage.setItem('studentSrn', srnVal);
           localStorage.setItem('studentUsn', srnVal);
-          localStorage.setItem('studentPassword', passwordVal);
           localStorage.setItem('studentCollege', collegeVal);
           localStorage.setItem('studentBranch', branchVal);
           localStorage.setItem('studentYear', yearVal);

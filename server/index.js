@@ -1,5 +1,5 @@
 // server/index.js
-// Minimal Express example to store entrance selections
+// Express backend and WebSocket server for AI Interview App
 
 const path = require('path');
 const crypto = require('crypto');
@@ -8,16 +8,15 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env.local') });
 
 const express = require('express');
 const fs = require('fs').promises;
-const { MongoClient, ObjectId } = require('mongodb');
+const { MongoClient } = require('mongodb');
 const http = require('http');
-const os = require('os');
-const { execFile } = require('child_process');
 const { WebSocketServer } = require('ws');
 const { GoogleGenAI } = require('@google/genai');
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const app = express();
 app.disable('x-powered-by');
+app.set('trust proxy', 1);
 
 // Security HTTP Headers Middleware
 app.use((req, res, next) => {
@@ -25,9 +24,10 @@ app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), display-capture=(self)');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss: https:;"
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss: https:; frame-ancestors 'self';"
   );
   next();
 });
@@ -63,6 +63,44 @@ setInterval(() => {
 
 // Authentication & Cryptographic Security Helpers
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+if (!process.env.SESSION_SECRET) {
+  console.warn('WARNING: SESSION_SECRET is not set. Using ephemeral secret (sessions will reset across restarts/serverless instances).');
+}
+if (!process.env.ADMIN_PASSWORD || process.env.ADMIN_PASSWORD === 'admin123') {
+  console.warn('WARNING: ADMIN_PASSWORD is using a weak or default value. Set a strong ADMIN_PASSWORD in environment variables.');
+}
+
+function isHttpsRequest(req) {
+  return Boolean(
+    req?.secure ||
+    req?.headers?.['x-forwarded-proto'] === 'https' ||
+    process.env.VERCEL ||
+    process.env.NODE_ENV === 'production'
+  );
+}
+
+function buildCookie(name, value, maxAgeSeconds, req, sameSite = 'Strict') {
+  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
+  return `${name}=${encodeURIComponent(value)}; HttpOnly; SameSite=${sameSite}; Path=/; Max-Age=${maxAgeSeconds}${secureAttr}`;
+}
+
+function parseCookies(req) {
+  const list = {};
+  const rc = req?.headers?.cookie;
+  if (!rc) return list;
+  rc.split(';').forEach(cookie => {
+    const parts = cookie.split('=');
+    if (parts.length >= 2) {
+      const key = parts.shift().trim();
+      try {
+        list[key] = decodeURIComponent(parts.join('='));
+      } catch {
+        list[key] = parts.join('=');
+      }
+    }
+  });
+  return list;
+}
 
 function createAdminToken() {
   const expiresAt = Date.now() + 8 * 3600 * 1000; // 8 hours
@@ -95,16 +133,49 @@ function getAdminAuth(req) {
     const bearerToken = authHeader.slice(7).trim();
     if (verifyAdminToken(bearerToken)) return true;
   }
-  const rc = req.headers?.cookie;
-  if (!rc) return false;
-  const list = {};
-  rc.split(';').forEach(cookie => {
-    const parts = cookie.split('=');
-    if (parts.length >= 2) {
-      list[parts.shift().trim()] = decodeURIComponent(parts.join('='));
+  const cookies = parseCookies(req);
+  return verifyAdminToken(cookies['admin_auth']);
+}
+
+function createStudentToken(srn) {
+  const cleanSrn = String(srn || '').trim().toUpperCase();
+  const expiresAt = Date.now() + 24 * 3600 * 1000; // 24 hours
+  const payload = `student:${cleanSrn}:${expiresAt}`;
+  const hmac = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
+  return `${payload}:${hmac}`;
+}
+
+function verifyStudentToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split(':');
+  if (parts.length !== 4) return null;
+  const [role, srn, expiresStr, signature] = parts;
+  if (role !== 'student' || !srn) return null;
+  const expiresAt = parseInt(expiresStr, 10);
+  if (isNaN(expiresAt) || Date.now() > expiresAt) return null;
+  const expectedPayload = `${role}:${srn}:${expiresStr}`;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(expectedPayload).digest('hex');
+  try {
+    if (!crypto.timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expectedSig, 'hex'))) {
+      return null;
     }
-  });
-  return verifyAdminToken(list['admin_auth']);
+    return { srn };
+  } catch {
+    return null;
+  }
+}
+
+function getStudentAuth(req) {
+  if (!req) return null;
+  const cookies = parseCookies(req);
+  return verifyStudentToken(cookies['student_auth']);
+}
+
+function timingSafeCompareStrings(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 function hashPassword(password) {
@@ -163,17 +234,13 @@ app.use((req, res, next) => {
     cleanPath.endsWith('.yml') ||
     cleanPath.endsWith('.yaml') ||
     cleanPath.endsWith('.lock') ||
-    cleanPath.includes('dockerfile') ||
-    cleanPath.includes('clear_data')
+    cleanPath.includes('dockerfile')
   ) {
     return res.status(403).json({ error: 'Forbidden: Direct access to source and configuration files is denied.' });
   }
 
   // Admin page protection: require authentication before loading admin HTML files
-  if (
-    (cleanPath.startsWith('/admin') && cleanPath.endsWith('.html') && cleanPath !== '/admin_login.html') ||
-    cleanPath === '/admin.html'
-  ) {
+  if (cleanPath.startsWith('/admin') && cleanPath.endsWith('.html') && cleanPath !== '/admin_login.html') {
     if (!getAdminAuth(req)) {
       return res.redirect('/admin_login.html');
     }
@@ -191,38 +258,9 @@ let cachedInstructions = null;
 const sessions = new Map();
 function getSession(id) {
   if (!sessions.has(id)) {
-    sessions.set(id, { admins: new Set(), candidates: new Set(), lastPreview: null, lastDraft: null });
+    sessions.set(id, { admins: new Set(), candidates: new Set(), lastDraft: null });
   }
   return sessions.get(id);
-}
-
-async function savePreviewSnapshot(id, preview) {
-  const { image, previewType } = preview;
-  const m = String(image).match(/^data:(image\/[^;]+);base64,(.+)$/);
-  if (!m) return;
-  const mime = m[1];
-  const b64 = m[2];
-  const ext = mime.split('/')[1] === 'jpeg' ? 'jpg' : mime.split('/')[1];
-  const suffix = previewType ? `-${previewType}` : '';
-  await fs.mkdir(previewsDir, { recursive: true });
-  const filePath = path.join(previewsDir, `${id}${suffix}.${ext}`);
-  await fs.writeFile(filePath, Buffer.from(b64, 'base64'));
-}
-
-function broadcastPreview(id, preview) {
-  const session = getSession(id);
-  session.lastPreview = preview;
-  void savePreviewSnapshot(id, preview).catch(err => console.warn('save preview snapshot failed:', err));
-  console.log(`broadcastPreview: session=${id} previewType=${preview.previewType} adminCount=${session.admins.size}`);
-  for (const ws of session.admins) {
-    if (ws.readyState === 1) {
-      try {
-        ws.send(JSON.stringify({ type: 'preview', ...preview }));
-      } catch (err) {
-        console.warn('broadcastPreview send failed:', err.message);
-      }
-    }
-  }
 }
 
 function broadcastDraft(id, text) {
@@ -251,128 +289,21 @@ function cleanupClient(ws) {
   }
 }
 
-const compileTempDir = process.env.VERCEL
-  ? path.join(os.tmpdir(), 'compile')
-  : path.join(__dirname, '..', 'tmp', 'compile');
-
-function formatResult(stdout, stderr) {
-  const output = `${stdout || ''}${stderr || ''}`.trim();
-  return output || 'No output';
-}
-
-function execFilePromise(command, args, options = {}) {
-  return new Promise((resolve, reject) => {
-    execFile(command, args, options, (err, stdout, stderr) => {
-      if (err && err.code !== 0) {
-        return resolve({ error: err, stdout: stdout || '', stderr: stderr || '' });
-      }
-      resolve({ stdout: stdout || '', stderr: stderr || '' });
-    });
-  });
-}
-
-async function runCompileJob(language, code) {
-  const normalized = String(language || '').toLowerCase().trim();
-  const supported = {
-    python: 'script.py',
-    javascript: 'script.js',
-    c: 'program.c',
-    cpp: 'program.cpp',
-    java: 'Main.java'
-  };
-  const sourceName = supported[normalized];
-  if (!sourceName) {
-    return { error: `Unsupported language: ${language}` };
-  }
-
-  if (typeof code !== 'string' || code.length > 50000) {
-    return { error: 'Code submission exceeds size limit (50KB maximum)' };
-  }
-
-  const jobId = `job-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-  const targetDir = path.join(compileTempDir, jobId);
-  await fs.mkdir(targetDir, { recursive: true });
-  const sourcePath = path.join(targetDir, sourceName);
-  await fs.writeFile(sourcePath, code, 'utf8');
-
-  try {
-    if (normalized === 'python') {
-      let result = await execFilePromise('python', [sourcePath], { cwd: targetDir, timeout: 5000, maxBuffer: 1024 * 1024 });
-      if (result.error && result.error.code === 'ENOENT') {
-        result = await execFilePromise('python3', [sourcePath], { cwd: targetDir, timeout: 5000, maxBuffer: 1024 * 1024 });
-      }
-      return { output: formatResult(result.stdout, result.stderr), error: result.error ? result.error.message : null };
-    }
-
-    if (normalized === 'javascript') {
-      const nodePath = process.execPath || 'node';
-      const result = await execFilePromise(nodePath, [sourcePath], { cwd: targetDir, timeout: 5000, maxBuffer: 1024 * 1024 });
-      return { output: formatResult(result.stdout, result.stderr), error: result.error ? result.error.message : null };
-    }
-
-    if (normalized === 'c' || normalized === 'cpp') {
-      const executableName = process.platform === 'win32' ? 'program.exe' : 'program';
-      const executablePath = path.join(targetDir, executableName);
-      const compiler = normalized === 'c' ? 'gcc' : 'g++';
-      const compileResult = await execFilePromise(compiler, [sourcePath, '-o', executablePath], { cwd: targetDir, timeout: 10000, maxBuffer: 1024 * 1024 });
-      if (compileResult.error) {
-        return { output: formatResult(compileResult.stdout, compileResult.stderr), error: compileResult.error.message };
-      }
-      const runResult = await execFilePromise(executablePath, [], { cwd: targetDir, timeout: 5000, maxBuffer: 1024 * 1024 });
-      return { output: formatResult(runResult.stdout, runResult.stderr), error: runResult.error ? runResult.error.message : null };
-    }
-
-    if (normalized === 'java') {
-      const compileResult = await execFilePromise('javac', [sourcePath], { cwd: targetDir, timeout: 10000, maxBuffer: 1024 * 1024 });
-      if (compileResult.error) {
-        return { output: formatResult(compileResult.stdout, compileResult.stderr), error: compileResult.error.message };
-      }
-      const runResult = await execFilePromise('java', ['-cp', targetDir, 'Main'], { cwd: targetDir, timeout: 5000, maxBuffer: 1024 * 1024 });
-      return { output: formatResult(runResult.stdout, runResult.stderr), error: runResult.error ? runResult.error.message : null };
-    }
-
-    return { error: `Language ${language} is not supported` };
-  } finally {
-    // Clean up job directory to prevent disk exhaustion
-    await fs.rm(targetDir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
 const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URI || 'mongodb://localhost:27017/ai_interview';
 const DB_NAME = 'ai_interview';
-const fallbackPath = path.join(__dirname, '..', 'db', 'fallback-entrances.json');
 const sessionsFallbackPath = path.join(__dirname, '..', 'db', 'fallback-sessions.json');
-const previewsDir = process.env.VERCEL
-  ? path.join(os.tmpdir(), 'previews')
-  : path.join(__dirname, '..', 'db', 'previews');
 let dbClient = null;
 let mongoUnavailable = false;
-let backupEntrances = [];
 let backupSessions = [];
 
 function loadFallback() {
   const fsSync = require('fs');
-  try {
-    const content = fsSync.readFileSync(fallbackPath, 'utf8');
-    backupEntrances = JSON.parse(content);
-  } catch (err) {
-    if (err.code !== 'ENOENT') console.warn('Failed to load fallback data', err);
-    backupEntrances = [];
-  }
   try {
     const content = fsSync.readFileSync(sessionsFallbackPath, 'utf8');
     backupSessions = JSON.parse(content);
   } catch (err) {
     if (err.code !== 'ENOENT') console.warn('Failed to load fallback sessions data', err);
     backupSessions = [];
-  }
-}
-
-async function saveFallback() {
-  try {
-    await fs.writeFile(fallbackPath, JSON.stringify(backupEntrances, null, 2), 'utf8');
-  } catch (err) {
-    console.warn('Failed to save fallback data', err);
   }
 }
 
@@ -415,14 +346,6 @@ async function connectDb() {
     }
     return null;
   }
-}
-
-function shuffleArray(array) {
-  for (let i = array.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [array[i], array[j]] = [array[j], array[i]];
-  }
-  return array;
 }
 
 async function get10QuestionsForRoundAndLevel(round, level = 1) {
@@ -673,10 +596,6 @@ Respond ONLY with a valid JSON object in this exact format:
 async function runBackgroundEvaluation(sessionId, transcript, vallyMetricsHistory) {
   console.log(`Starting background evaluation for session ${sessionId}...`);
   try {
-    const transcriptStr = transcript
-      .map(m => `${m.role === 'ai' ? 'INTERVIEWER' : m.role === 'student' ? 'CANDIDATE' : 'ADMIN'}: ${m.text}`)
-      .join('\n');
-
     let savedVallyMetrics = null;
     let historyForScore = vallyMetricsHistory || [];
     let warningsCount = 0;
@@ -862,29 +781,60 @@ Provide exactly 2-3 key strengths and exactly 2-3 key improvements based on the 
   }
 }
 
+async function findSessionById(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
+  if (mongoUnavailable) {
+    return backupSessions.find(s => s.sessionId === sessionId) || null;
+  }
+  const client = await connectDb();
+  if (client) {
+    const db = client.db(DB_NAME);
+    return await db.collection('interviewsessions').findOne({ sessionId });
+  }
+  return backupSessions.find(s => s.sessionId === sessionId) || null;
+}
+
+async function authorizeSessionAccess(req, sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId.trim()) {
+    return { authorized: false, status: 400, error: 'Missing sessionId' };
+  }
+  const session = await findSessionById(sessionId);
+  if (getAdminAuth(req)) {
+    if (!session) return { authorized: false, status: 404, error: 'Session not found' };
+    return { authorized: true, isAdmin: true, session };
+  }
+  const studentAuth = getStudentAuth(req);
+  if (!studentAuth) {
+    return { authorized: false, status: 401, error: 'Authentication required' };
+  }
+  if (!session) {
+    return { authorized: false, status: 404, error: 'Session not found' };
+  }
+  const ownerSrn = String(session.srn || session.usn || '').trim().toUpperCase();
+  if (!ownerSrn || ownerSrn !== studentAuth.srn) {
+    return { authorized: false, status: 403, error: 'Forbidden: Session belongs to another student' };
+  }
+  return { authorized: true, isAdmin: false, srn: studentAuth.srn, session };
+}
+
 async function startServer() {
   loadFallback();
-  console.log(`Loaded fallback entrances: ${backupEntrances.length}`);
   console.log(`Loaded fallback sessions: ${backupSessions.length}`);
 
   // Admin Endpoints
   app.post('/api/admin/login', rateLimit('admin-login', 5, 5 * 60 * 1000), (req, res) => {
     const { password } = req.body;
     const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
-    if (typeof password !== 'string' || password !== adminPassword) {
+    if (typeof password !== 'string' || !timingSafeCompareStrings(password, adminPassword)) {
       return res.status(401).json({ error: 'Invalid password' });
     }
     const token = createAdminToken();
-    const isProd = process.env.NODE_ENV === 'production';
-    res.setHeader(
-      'Set-Cookie',
-      `admin_auth=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${isProd ? '; Secure' : ''}`
-    );
-    res.json({ success: true, token });
+    res.setHeader('Set-Cookie', buildCookie('admin_auth', token, 28800, req, 'Strict'));
+    res.json({ success: true });
   });
 
   app.post('/api/admin/logout', (req, res) => {
-    res.setHeader('Set-Cookie', 'admin_auth=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+    res.setHeader('Set-Cookie', buildCookie('admin_auth', '', 0, req, 'Strict'));
     res.json({ success: true });
   });
 
@@ -1068,41 +1018,18 @@ async function startServer() {
     if (typeof studentName !== 'string' || (!srn && !usn)) {
       return res.status(400).json({ error: "Missing required fields" });
     }
-    const finalSrn = String(srn || usn || '').trim().toUpperCase();
-    if (!studentName.trim() || !finalSrn) {
-      return res.status(400).json({ error: "Missing required fields" });
+    const rawSrn = srn || usn;
+    if (typeof rawSrn !== 'string') {
+      return res.status(400).json({ error: "Invalid SRN format" });
     }
-    
-    // Hash password securely if provided
-    let passwordHash = null;
-    let passwordSalt = null;
-    if (typeof password === 'string' && password.trim()) {
-      const hp = hashPassword(password.trim());
-      passwordHash = hp.hash;
-      passwordSalt = hp.salt;
+    const finalSrn = rawSrn.trim().toUpperCase();
+    if (!studentName.trim() || studentName.trim().length > 100 || !/^[A-Z0-9_\-]{2,40}$/.test(finalSrn)) {
+      return res.status(400).json({ error: "Invalid name or SRN format" });
     }
 
     const sessionId = `${finalSrn}-${Date.now()}`;
-    
-    const doc = {
-      sessionId,
-      mode: 'ai',
-      adminMessage: null,
-      studentAnswer: null,
-      studentName: studentName.trim(),
-      srn: finalSrn,
-      usn: finalSrn, // Keep usn populated for legacy support
-      college: typeof college === 'string' ? college.trim() : '',
-      branch: typeof branch === 'string' ? branch.trim() : '',
-      year: typeof year === 'string' ? year : '4th Year',
-      passwordHash,
-      passwordSalt,
-      status: 'in_progress',
-      aiStatus: 'active',
-      startTime: new Date(),
-      updatedAt: new Date(),
-      transcript: []
-    };
+    const studentAuth = getStudentAuth(req);
+    const isAuthenticatedOwner = Boolean(studentAuth && studentAuth.srn === finalSrn);
 
     try {
       let existingSession = null;
@@ -1124,15 +1051,61 @@ async function startServer() {
         }
       }
 
+      let passwordHash = null;
+      let passwordSalt = null;
+
       if (existingSession) {
         const storedHash = existingSession.passwordHash || existingSession.password;
         const storedSalt = existingSession.passwordSalt || null;
         if (storedHash) {
-          if (!password || !verifyPassword(String(password).trim(), storedHash, storedSalt)) {
-            return res.status(400).json({ error: "This SRN is already registered. Please log in instead." });
+          if (isAuthenticatedOwner) {
+            if (existingSession.passwordHash && existingSession.passwordSalt) {
+              passwordHash = existingSession.passwordHash;
+              passwordSalt = existingSession.passwordSalt;
+            } else {
+              const hp = hashPassword(String(existingSession.password));
+              passwordHash = hp.hash;
+              passwordSalt = hp.salt;
+            }
+          } else if (typeof password === 'string' && password.trim() && verifyPassword(password.trim(), storedHash, storedSalt)) {
+            const hp = hashPassword(password.trim());
+            passwordHash = hp.hash;
+            passwordSalt = hp.salt;
+          } else {
+            return res.status(401).json({ error: "This SRN is already registered. Please log in instead." });
           }
         }
+      } else {
+        if (typeof password !== 'string' || password.trim().length < 4 || password.trim().length > 128) {
+          return res.status(400).json({ error: "Password must be between 4 and 128 characters." });
+        }
+        const hp = hashPassword(password.trim());
+        passwordHash = hp.hash;
+        passwordSalt = hp.salt;
       }
+
+      const doc = {
+        sessionId,
+        mode: 'ai',
+        adminMessage: null,
+        studentAnswer: null,
+        studentName: studentName.trim(),
+        srn: finalSrn,
+        usn: finalSrn, // Keep usn populated for legacy support
+        college: typeof college === 'string' ? college.trim().slice(0, 120) : '',
+        branch: typeof branch === 'string' ? branch.trim().slice(0, 80) : '',
+        year: typeof year === 'string' ? year.slice(0, 30) : '4th Year',
+        passwordHash,
+        passwordSalt,
+        status: 'in_progress',
+        aiStatus: 'active',
+        startTime: new Date(),
+        updatedAt: new Date(),
+        transcript: []
+      };
+
+      const studentToken = createStudentToken(finalSrn);
+      res.setHeader('Set-Cookie', buildCookie('student_auth', studentToken, 86400, req, 'Lax'));
 
       if (mongoUnavailable) {
         backupSessions = backupSessions.filter(s => s.sessionId !== sessionId);
@@ -1188,6 +1161,8 @@ async function startServer() {
           delete session.password;
           await saveSessionsFallback();
         }
+        const studentToken = createStudentToken(finalSrn);
+        res.setHeader('Set-Cookie', buildCookie('student_auth', studentToken, 86400, req, 'Lax'));
         return res.json({
           success: true,
           studentName: session.studentName,
@@ -1224,6 +1199,8 @@ async function startServer() {
             { $set: { passwordHash: hp.hash, passwordSalt: hp.salt }, $unset: { password: "" } }
           );
         }
+        const studentToken = createStudentToken(finalSrn);
+        res.setHeader('Set-Cookie', buildCookie('student_auth', studentToken, 86400, req, 'Lax'));
         return res.json({
           success: true,
           studentName: session.studentName,
@@ -1243,6 +1220,8 @@ async function startServer() {
       if (storedHash && !verifyPassword(password, storedHash, storedSalt)) {
         return res.status(401).json({ error: "Incorrect password for this SRN." });
       }
+      const studentToken = createStudentToken(finalSrn);
+      res.setHeader('Set-Cookie', buildCookie('student_auth', studentToken, 86400, req, 'Lax'));
       res.json({
         success: true,
         studentName: session.studentName,
@@ -1257,8 +1236,13 @@ async function startServer() {
     }
   });
 
+  app.post('/api/student/logout', (req, res) => {
+    res.setHeader('Set-Cookie', buildCookie('student_auth', '', 0, req, 'Lax'));
+    res.json({ success: true });
+  });
+
   // check if SRN is already registered
-  app.get('/api/student/check-srn', async (req, res) => {
+  app.get('/api/student/check-srn', rateLimit('student-check-srn', 30, 5 * 60 * 1000), async (req, res) => {
     const srn = req.query.srn;
     const finalSrn = typeof srn === 'string' ? srn.trim().toUpperCase() : '';
     if (!finalSrn) return res.status(400).json({ error: "Missing srn" });
@@ -1292,6 +1276,13 @@ async function startServer() {
     const srn = typeof req.query.srn === 'string' ? req.query.srn : typeof req.query.usn === 'string' ? req.query.usn : '';
     if (!srn.trim()) return res.status(400).json({ error: 'Missing srn' });
     const cleanSrn = srn.trim().toUpperCase();
+
+    const isAdmin = getAdminAuth(req);
+    const studentAuth = getStudentAuth(req);
+    if (!isAdmin) {
+      if (!studentAuth) return res.status(401).json({ error: 'Authentication required' });
+      if (studentAuth.srn !== cleanSrn) return res.status(403).json({ error: 'Forbidden' });
+    }
 
     try {
       if (mongoUnavailable) {
@@ -1329,10 +1320,17 @@ async function startServer() {
   // Get student level progress for a specific round
   app.get('/api/student/levels', async (req, res) => {
     try {
-      const srn = (req.query.srn || '').trim().toUpperCase();
-      const round = (req.query.round || 'Basic Introduction').trim();
+      const srn = (typeof req.query.srn === 'string' ? req.query.srn : '').trim().toUpperCase();
+      const round = (typeof req.query.round === 'string' ? req.query.round : 'Basic Introduction').trim();
 
       if (!srn) return res.status(400).json({ error: 'Missing srn parameter' });
+
+      const isAdmin = getAdminAuth(req);
+      const studentAuth = getStudentAuth(req);
+      if (!isAdmin) {
+        if (!studentAuth) return res.status(401).json({ error: 'Authentication required' });
+        if (studentAuth.srn !== srn) return res.status(403).json({ error: 'Forbidden' });
+      }
 
       let completedSessions = [];
 
@@ -1399,51 +1397,37 @@ async function startServer() {
   app.post('/api/interview/start', async (req, res) => {
     try {
       const { sessionId } = req.body;
-      let round = req.body.round || "Technical Round";
-      let level = 1;
-
-      if (sessionId) {
-        if (mongoUnavailable) {
-          const s = backupSessions.find(x => x.sessionId === sessionId);
-          if (s && s.round) round = s.round;
-          if (s && s.level) level = s.level;
-        } else {
-          const client = await connectDb();
-          if (client) {
-            const db = client.db(DB_NAME);
-            const s = await db.collection('interviewsessions').findOne({ sessionId });
-            if (s && s.round) round = s.round;
-            if (s && s.level) level = s.level;
-          }
-        }
+      const auth = await authorizeSessionAccess(req, sessionId);
+      if (!auth.authorized) {
+        return res.status(auth.status).json({ error: auth.error });
       }
 
-      if (req.body.level) level = parseInt(req.body.level) || 1;
+      let round = auth.session.round || (typeof req.body.round === 'string' ? req.body.round : "Technical Round");
+      let level = auth.session.level || 1;
+      if (req.body.level) level = Math.max(1, Math.min(25, parseInt(req.body.level, 10) || 1));
 
       const questions = await get10QuestionsForRoundAndLevel(round, level);
       
       // Save selected questions and level to the session
-      if (sessionId) {
-        if (mongoUnavailable) {
-          const s = backupSessions.find(x => x.sessionId === sessionId);
-          if (s) {
-            s.selectedQuestions = questions;
-            s.level = level;
-            await saveSessionsFallback();
-          }
-        } else {
-          const client = await connectDb();
-          if (client) {
-            const db = client.db(DB_NAME);
-            await db.collection('interviewsessions').updateOne({ sessionId }, { $set: { selectedQuestions: questions, level } });
-          }
+      if (mongoUnavailable) {
+        const s = backupSessions.find(x => x.sessionId === sessionId);
+        if (s) {
+          s.selectedQuestions = questions;
+          s.level = level;
+          await saveSessionsFallback();
+        }
+      } else {
+        const client = await connectDb();
+        if (client) {
+          const db = client.db(DB_NAME);
+          await db.collection('interviewsessions').updateOne({ sessionId }, { $set: { selectedQuestions: questions, level } });
         }
       }
 
       res.json({ question: questions[0], round, level, selectedQuestions: questions });
     } catch (err) {
       console.error(err);
-      res.json({ question: "Hello! Let's start with your background. Can you tell me about yourself?" });
+      res.status(500).json({ error: "Failed to start interview" });
     }
   });
 
@@ -1451,35 +1435,23 @@ async function startServer() {
   app.post('/api/interview/answer', async (req, res) => {
     try {
       const { sessionId, history, selectedQuestions } = req.body;
-      let round = "Technical Round";
-      let level = 1;
-      let questions = selectedQuestions;
-
-      if (!questions || questions.length === 0) {
-        if (sessionId) {
-          if (mongoUnavailable) {
-            const s = backupSessions.find(x => x.sessionId === sessionId);
-            if (s && s.round) round = s.round;
-            if (s && s.level) level = s.level;
-            if (s && s.selectedQuestions) questions = s.selectedQuestions;
-          } else {
-            const client = await connectDb();
-            if (client) {
-              const db = client.db(DB_NAME);
-              const s = await db.collection('interviewsessions').findOne({ sessionId });
-              if (s && s.round) round = s.round;
-              if (s && s.level) level = s.level;
-              if (s && s.selectedQuestions) questions = s.selectedQuestions;
-            }
-          }
-        }
+      const auth = await authorizeSessionAccess(req, sessionId);
+      if (!auth.authorized) {
+        return res.status(auth.status).json({ error: auth.error });
       }
+
+      let round = auth.session.round || "Technical Round";
+      let level = auth.session.level || 1;
+      let questions = Array.isArray(selectedQuestions) && selectedQuestions.length > 0
+        ? selectedQuestions
+        : auth.session.selectedQuestions;
 
       if (!questions || questions.length === 0) {
         questions = await get10QuestionsForRoundAndLevel(round, level);
       }
 
-      const aiMessageCount = history.filter(msg => msg.role === 'ai' || msg.role === 'admin').length;
+      const safeHistory = Array.isArray(history) ? history : [];
+      const aiMessageCount = safeHistory.filter(msg => msg && (msg.role === 'ai' || msg.role === 'admin')).length;
 
       if (aiMessageCount < questions.length) {
         res.json({ question: questions[aiMessageCount] });
@@ -1488,19 +1460,23 @@ async function startServer() {
       }
     } catch (err) {
       console.error(err);
-      res.json({ question: "Interesting. Can you elaborate more on this?" });
+      res.status(500).json({ error: "Failed to get next question" });
     }
   });
 
   // interview evaluate (async background metrics evaluation & AI transcription correction)
-  app.post('/api/interview/evaluate', async (req, res) => {
+  app.post('/api/interview/evaluate', rateLimit('interview-eval', 30, 60 * 1000), async (req, res) => {
     try {
       const { sessionId, answer, question } = req.body;
-      if (!sessionId || !answer) {
+      if (!sessionId || typeof answer !== 'string' || !answer.trim()) {
         return res.status(400).json({ error: 'Missing sessionId or answer' });
       }
+      const auth = await authorizeSessionAccess(req, sessionId);
+      if (!auth.authorized) {
+        return res.status(auth.status).json({ error: auth.error });
+      }
 
-      const evalResult = await evaluateAndCorrectResponse(sessionId, answer, question || "Unknown question");
+      const evalResult = await evaluateAndCorrectResponse(sessionId, answer.slice(0, 8000), typeof question === 'string' ? question.slice(0, 1000) : "Unknown question");
       res.json({ metrics: evalResult.metrics, correctedText: evalResult.correctedText });
     } catch (err) {
       console.error("Async evaluation handler error:", err);
@@ -1510,70 +1486,64 @@ async function startServer() {
 
   // interview sync (GET & POST)
   app.get('/api/interview/sync', async (req, res) => {
-    const sessionId = req.query.sessionId;
-    if (!sessionId) return res.status(400).json({ error: "Missing sessionId" });
-
-    try {
-      if (mongoUnavailable) {
-        let session = backupSessions.find(s => s.sessionId === sessionId);
-        if (!session) {
-          session = { sessionId, mode: 'ai', status: 'in_progress', aiStatus: 'active', transcript: [], startTime: new Date(), updatedAt: new Date() };
-          backupSessions.unshift(session);
-          await saveSessionsFallback();
-        }
-        return res.json({ session: sanitizeSession(session) });
-      }
-
-      const client = await connectDb();
-      if (client) {
-        const db = client.db(DB_NAME);
-        let session = await db.collection('interviewsessions').findOne({ sessionId });
-        if (!session) {
-          session = { sessionId, mode: 'ai', status: 'in_progress', aiStatus: 'active', transcript: [], startTime: new Date(), updatedAt: new Date() };
-          await db.collection('interviewsessions').insertOne(session);
-        }
-        return res.json({ session: sanitizeSession(session) });
-      }
-
-      let session = backupSessions.find(s => s.sessionId === sessionId);
-      if (!session) {
-        session = { sessionId, mode: 'ai', status: 'in_progress', aiStatus: 'active', transcript: [], startTime: new Date(), updatedAt: new Date() };
-        backupSessions.unshift(session);
-        await saveSessionsFallback();
-      }
-      res.json({ session: sanitizeSession(session) });
-    } catch (err) {
-      console.error(err);
-      res.status(500).json({ error: "Failed to fetch session" });
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
+    const auth = await authorizeSessionAccess(req, sessionId);
+    if (!auth.authorized) {
+      return res.status(auth.status).json({ error: auth.error });
     }
+    return res.json({ session: sanitizeSession(auth.session) });
   });
 
   app.post('/api/interview/sync', async (req, res) => {
     const { sessionId, mode, adminMessage, studentAnswer, status, aiStatus, round, level, score, cheatingWarnings } = req.body;
-    if (!sessionId) return res.status(400).json({ error: "Missing sessionId" });
+    const auth = await authorizeSessionAccess(req, sessionId);
+    if (!auth.authorized) {
+      return res.status(auth.status).json({ error: auth.error });
+    }
+
+    // Only authenticated admins can set supervisor/scoring fields
+    if (!auth.isAdmin && (mode !== undefined || adminMessage !== undefined || aiStatus !== undefined || score !== undefined)) {
+      return res.status(403).json({ error: "Forbidden: Admin privileges required for this action" });
+    }
 
     const updates = {};
-    if (mode !== undefined) updates.mode = mode;
-    if (adminMessage !== undefined) updates.adminMessage = adminMessage;
-    if (studentAnswer !== undefined) updates.studentAnswer = studentAnswer;
-    if (cheatingWarnings !== undefined) updates.cheatingWarnings = Number(cheatingWarnings);
-    if (status !== undefined) {
+    if (auth.isAdmin) {
+      if (mode === 'ai' || mode === 'admin') updates.mode = mode;
+      if (typeof adminMessage === 'string' || adminMessage === null) updates.adminMessage = adminMessage;
+      if (aiStatus === 'active' || aiStatus === 'paused' || aiStatus === 'completed') updates.aiStatus = aiStatus;
+      if (score !== undefined) {
+        const numericScore = Number(score);
+        if (isNaN(numericScore) || numericScore < 0 || numericScore > 100) {
+          return res.status(400).json({ error: "Score must be between 0 and 100" });
+        }
+        updates.score = numericScore;
+        updates.status = 'completed';
+        updates.aiStatus = 'completed';
+        updates.completedAt = new Date();
+        updates.feedback = "Admin manually evaluated and completed the interview.";
+        updates.strengths = ["Completed supervised interview"];
+        updates.improvements = ["N/A"];
+      }
+    }
+
+    if (typeof studentAnswer === 'string' || studentAnswer === null) {
+      updates.studentAnswer = typeof studentAnswer === 'string' ? studentAnswer.slice(0, 8000) : null;
+    }
+    if (cheatingWarnings !== undefined) {
+      const warnCount = Number(cheatingWarnings);
+      if (!isNaN(warnCount) && warnCount >= 0 && warnCount <= 100) {
+        updates.cheatingWarnings = warnCount;
+      }
+    }
+    if (status === 'in_progress' || status === 'completed') {
       updates.status = status;
       if (status === 'completed') {
         updates.aiStatus = 'completed';
       }
     }
-    if (aiStatus !== undefined) updates.aiStatus = aiStatus;
-    if (round !== undefined) updates.round = round;
-    if (level !== undefined) updates.level = parseInt(level) || 1;
-    if (score !== undefined) {
-      updates.score = score;
-      updates.status = 'completed';
-      updates.aiStatus = 'completed';
-      updates.completedAt = new Date();
-      updates.feedback = "Admin manually evaluated and completed the interview.";
-      updates.strengths = ["Completed supervised interview"];
-      updates.improvements = ["N/A"];
+    if (typeof round === 'string' && round.trim()) updates.round = round.trim().slice(0, 80);
+    if (level !== undefined) {
+      updates.level = Math.max(1, Math.min(25, parseInt(level, 10) || 1));
     }
     updates.updatedAt = new Date();
 
@@ -1591,11 +1561,7 @@ async function startServer() {
 
     try {
       if (mongoUnavailable) {
-        let session = backupSessions.find(s => s.sessionId === sessionId);
-        if (!session) {
-          session = { sessionId, mode: 'ai', status: 'in_progress', aiStatus: 'active', transcript: [], startTime: new Date() };
-          backupSessions.unshift(session);
-        }
+        const session = backupSessions.find(s => s.sessionId === sessionId);
         Object.assign(session, updates);
         await saveSessionsFallback();
         return res.json({ success: true, session: sanitizeSession(session) });
@@ -1604,21 +1570,12 @@ async function startServer() {
       const client = await connectDb();
       if (client) {
         const db = client.db(DB_NAME);
-        let session = await db.collection('interviewsessions').findOne({ sessionId });
-        if (!session) {
-          session = { sessionId, mode: 'ai', status: 'in_progress', aiStatus: 'active', transcript: [], startTime: new Date() };
-          await db.collection('interviewsessions').insertOne(session);
-        }
         await db.collection('interviewsessions').updateOne({ sessionId }, { $set: updates });
         const updated = await db.collection('interviewsessions').findOne({ sessionId });
         return res.json({ success: true, session: sanitizeSession(updated) });
       }
 
-      let session = backupSessions.find(s => s.sessionId === sessionId);
-      if (!session) {
-        session = { sessionId, mode: 'ai', status: 'in_progress', aiStatus: 'active', transcript: [], startTime: new Date() };
-        backupSessions.unshift(session);
-      }
+      const session = backupSessions.find(s => s.sessionId === sessionId);
       Object.assign(session, updates);
       await saveSessionsFallback();
       res.json({ success: true, session: sanitizeSession(session) });
@@ -1699,11 +1656,15 @@ async function startServer() {
   });
 
   // interview complete (Gemini Evaluation)
-  app.post('/api/interview/complete', (req, res) => {
+  app.post('/api/interview/complete', async (req, res) => {
     try {
       const { sessionId, transcript, vallyMetricsHistory } = req.body;
       if (!sessionId || !Array.isArray(transcript)) {
         return res.status(400).json({ error: 'Missing sessionId or transcript' });
+      }
+      const auth = await authorizeSessionAccess(req, sessionId);
+      if (!auth.authorized) {
+        return res.status(auth.status).json({ error: auth.error });
       }
 
       // Send immediate success response to client so navigation transitions instantly
@@ -1719,206 +1680,46 @@ async function startServer() {
     }
   });
 
-  // /enter kept for backward-compatibility but entrance page is removed
-  app.post('/enter', async (req, res) => {
-  const { name, branch, field } = req.body;
-  if (!branch || !field) return res.status(400).json({ error: 'branch and field required' });
-  try {
-    const doc = { name: name || null, branch, field, createdAt: new Date() };
-    if (mongoUnavailable) {
-      doc.id = `fallback-${Date.now()}`;
-      backupEntrances.unshift(doc);
-      await saveFallback();
-      return res.json({ ok: true, id: doc.id, fallback: true });
-    }
-
-    const client = await connectDb();
-    if (client) {
-      const db = client.db(DB_NAME);
-      const result = await db.collection('entrances').insertOne(doc);
-      return res.json({ ok: true, id: String(result.insertedId) });
-    }
-
-    doc.id = `fallback-${Date.now()}`;
-    backupEntrances.unshift(doc);
-    await saveFallback();
-    res.json({ ok: true, id: doc.id, fallback: true });
-  } catch (err) {
-    console.error('/enter error:', err);
-    res.status(500).json({ error: 'internal' });
-  }
-});
-
-app.get('/api/entrances', async (req, res) => {
-  if (!getAdminAuth(req)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-  console.log('/api/entrances request, mongoUnavailable=', mongoUnavailable);
-  try {
-    if (mongoUnavailable) {
-      return res.json(backupEntrances);
-    }
-
-    const client = await connectDb();
-    if (client) {
-      const db = client.db(DB_NAME);
-        const items = await db.collection('entrances').find().sort({ createdAt: -1 }).toArray();
-        // normalize _id to id string for clients
-        const normalized = items.map(i => ({ ...i, id: i._id ? String(i._id) : i.id }));
-        return res.json(normalized);
-    }
-
-    res.json(backupEntrances);
-  } catch (err) {
-    console.error('/api/entrances error:', err);
-    res.status(500).json({ error: 'internal' });
-  }
-});
-
-app.get('/api/entrances/:id', async (req, res) => {
-  if (!getAdminAuth(req)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-  const id = req.params.id;
-  if (!/^[a-zA-Z0-9_\-]+$/.test(id)) {
-    return res.status(400).json({ error: 'Invalid id' });
-  }
-  try {
-    const client = await connectDb();
-    if (client && ObjectId.isValid(id)) {
-      const db = client.db(DB_NAME);
-      const item = await db.collection('entrances').findOne({ _id: new ObjectId(id) });
-      if (!item) return res.status(404).json({ error: 'not found' });
-      return res.json(item);
-    } else {
-      const item = backupEntrances.find(e => e.id === id);
-      if (!item) return res.status(404).json({ error: 'not found' });
-      return res.json(item);
-    }
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'internal' });
-  }
-});
-
-// Preview endpoints: save and serve latest snapshot for a given entrance id
-app.post('/api/compile', rateLimit('compile', 20, 60 * 1000), async (req, res) => {
-  try {
-    const { language, code } = req.body;
-    if (!language || !code) return res.status(400).json({ error: 'language and code required' });
-
-    const compileResult = await runCompileJob(language, code);
-    if (compileResult.error) {
-      return res.status(200).json({ ok: false, output: compileResult.output, error: compileResult.error });
-    }
-
-    res.json({ ok: true, output: compileResult.output });
-  } catch (err) {
-    console.error('/api/compile POST error:', err);
-    res.status(500).json({ error: 'internal' });
-  }
-});
-
-app.post('/api/preview/:id', async (req, res) => {
-  try {
-    const id = req.params.id;
-    if (!/^[a-zA-Z0-9_\-]+$/.test(id)) {
-      return res.status(400).json({ error: 'invalid id' });
-    }
-    const { image, type } = req.body;
-    if (!image) return res.status(400).json({ error: 'image required' });
-
-    const cleanType = type && /^[a-zA-Z0-9_\-]+$/.test(type) ? type : '';
-    const m = String(image).match(/^data:(image\/(jpeg|jpg|png|webp));base64,(.+)$/);
-    if (!m) return res.status(400).json({ error: 'invalid image data' });
-    const mime = m[1];
-    const b64 = m[3];
-    const ext = mime.split('/')[1] === 'jpeg' ? 'jpg' : mime.split('/')[1];
-    const suffix = cleanType ? `-${cleanType}` : '';
-
-    await fs.mkdir(previewsDir, { recursive: true });
-    const fileName = `${id}${suffix}.${ext}`;
-    const filePath = path.join(previewsDir, fileName);
-
-    // Path traversal defense
-    if (!path.resolve(filePath).startsWith(path.resolve(previewsDir))) {
-      return res.status(400).json({ error: 'invalid path' });
-    }
-
-    const buf = Buffer.from(b64, 'base64');
-    await fs.writeFile(filePath, buf);
-    res.json({ ok: true });
-  } catch (err) {
-    console.error('/api/preview POST error:', err);
-    res.status(500).json({ error: 'internal' });
-  }
-});
-
-app.get('/api/preview/:id', async (req, res) => {
-  try {
-    const id = req.params.id;
-    if (!/^[a-zA-Z0-9_\-]+$/.test(id)) {
-      return res.status(400).json({ error: 'invalid id' });
-    }
-    const files = await fs.readdir(previewsDir).catch(() => []);
-    const qtype = req.query.type; // e.g., 'screen' or 'cam'
-    const cleanType = qtype && /^[a-zA-Z0-9_\-]+$/.test(qtype) ? qtype : null;
-    let found = null;
-    if (cleanType) {
-      found = files.find(f => f.startsWith(id + `-${cleanType}.`));
-    }
-    if (!found) {
-      // fallback: prefer screen file, then any matching id.*
-      found = files.find(f => f.startsWith(id + '-screen.')) || files.find(f => f.startsWith(id + '.')) || files.find(f => f.startsWith(id + '-cam.'));
-    }
-    if (!found) return res.status(404).json({ error: 'not found' });
-    const filePath = path.join(previewsDir, found);
-
-    // Path traversal defense
-    if (!path.resolve(filePath).startsWith(path.resolve(previewsDir))) {
-      return res.status(400).json({ error: 'invalid path' });
-    }
-
-    const buf = await fs.readFile(filePath);
-    const ext = path.extname(found).slice(1);
-    const mime = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
-    res.type(mime).send(buf);
-  } catch (err) {
-    console.error('/api/preview GET error:', err);
-    res.status(500).json({ error: 'internal' });
-  }
-});
-
   const PORT = process.env.PORT || 3000;
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
 
   wss.on('connection', (ws, req) => {
     ws.role = null;
     ws.sessionId = null;
     console.log('ws connection established');
 
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       try {
         const message = JSON.parse(raw.toString());
         if (message.type === 'register' && message.role && message.id) {
-          if (message.role === 'admin' && !getAdminAuth(req)) {
-            console.warn('Unauthorized admin WebSocket connection attempt rejected');
-            try {
-              ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized: Admin authentication required' }));
-            } catch (e) {}
+          if (message.role === 'admin') {
+            if (!getAdminAuth(req)) {
+              console.warn('Unauthorized admin WebSocket connection attempt rejected');
+              try {
+                ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized: Admin authentication required' }));
+              } catch (e) {}
+              return;
+            }
+          } else if (message.role === 'candidate') {
+            const auth = await authorizeSessionAccess(req, String(message.id));
+            if (!auth.authorized) {
+              console.warn('Unauthorized candidate WebSocket connection attempt rejected');
+              try {
+                ws.send(JSON.stringify({ type: 'error', message: auth.error }));
+              } catch (e) {}
+              return;
+            }
+          } else {
             return;
           }
 
           ws.role = message.role;
           ws.sessionId = String(message.id);
-          const session = getSession(message.id);
-          console.log(`ws register: role=${message.role} id=${message.id}`);
+          const session = getSession(ws.sessionId);
+          console.log(`ws register: role=${message.role} id=${ws.sessionId}`);
           if (message.role === 'admin') {
             session.admins.add(ws);
-            if (session.lastPreview) {
-              ws.send(JSON.stringify({ type: 'preview', ...session.lastPreview }));
-            }
             if (session.lastDraft) {
               ws.send(JSON.stringify({ type: 'draft', text: session.lastDraft }));
             }
@@ -1926,13 +1727,6 @@ app.get('/api/preview/:id', async (req, res) => {
             session.candidates.add(ws);
           }
           return;
-        }
-
-        if (message.type === 'preview' && ws.role === 'candidate' && ws.sessionId) {
-          const { previewType, image } = message;
-          if (!previewType || !image) return;
-          console.log(`ws preview: session=${ws.sessionId} type=${previewType}`);
-          broadcastPreview(ws.sessionId, { previewType, image });
         }
 
         if (message.type === 'draft' && ws.role === 'candidate' && ws.sessionId) {

@@ -146,7 +146,14 @@
 
     // Fetch Completed Sessions
     fetch(`/api/student/sessions?srn=${encodeURIComponent(srn)}`)
-      .then(res => res.json())
+      .then(res => {
+        if (res.status === 401 || res.status === 403) {
+          localStorage.clear();
+          window.location.href = '/student_registration.html';
+          throw new Error('Unauthorized');
+        }
+        return res.json();
+      })
       .then(data => {
         loadingPanel.style.display = 'none';
         
@@ -215,11 +222,12 @@
                   </div>
                   <div class="score-summary-lbl">${label}</div>
                 </div>
-                <button class="btn-secondary" onclick="viewReport('${session.sessionId}')" style="padding: 0.5rem 1rem; font-size: 0.875rem; white-space: nowrap;">
+                <button class="btn-secondary view-report-btn" style="padding: 0.5rem 1rem; font-size: 0.875rem; white-space: nowrap;">
                   View Report →
                 </button>
               </div>
             `;
+            card.querySelector('.view-report-btn').addEventListener('click', () => viewReport(session.sessionId));
             listPanel.appendChild(card);
           });
           listPanel.style.display = 'grid';
@@ -231,7 +239,12 @@
       });
 
     function escapeHTML(str) {
-      return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function viewReport(id) {

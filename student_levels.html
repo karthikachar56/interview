@@ -488,6 +488,11 @@
     async function loadLevelProgress() {
       try {
         const res = await fetch(`/api/student/levels?srn=${encodeURIComponent(srn)}&round=${encodeURIComponent(selectedRound)}`);
+        if (res.status === 401 || res.status === 403) {
+          localStorage.clear();
+          window.location.href = '/student_registration.html';
+          return;
+        }
         if (res.ok) {
           progressData = await res.json();
         }
@@ -586,17 +591,30 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
           });
+          if (regRes.status === 401 || regRes.status === 403) {
+            localStorage.clear();
+            window.location.href = '/student_registration.html';
+            return;
+          }
           const regData = await regRes.json();
+          if (!regRes.ok) {
+            throw new Error(regData.error || 'Failed to register session');
+          }
           sessionId = regData.sessionId;
           localStorage.setItem('currentSessionId', sessionId);
         }
 
         // Sync round and level
-        await fetch('/api/interview/sync', {
+        const syncRes = await fetch('/api/interview/sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId, round: selectedRound, level: lvl })
         });
+        if (syncRes.status === 401 || syncRes.status === 403) {
+          localStorage.clear();
+          window.location.href = '/student_registration.html';
+          return;
+        }
 
         window.location.href = '/student_setup.html';
       } catch (err) {

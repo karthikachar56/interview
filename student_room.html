@@ -122,9 +122,6 @@
       </div>
     </div>
 
-    <!-- Hidden snapshot helper canvas -->
-    <canvas id="snapshotCanvas" style="display: none;"></canvas>
-
     <!-- Bottom Controls Bar -->
     <div class="controls-bar glass-panel animate-fade-in-up" style="animation-delay: 0.3s;">
       <div class="control-group">
@@ -166,15 +163,12 @@
     let isEnding = false;
     let screenShareOn = false;
     let transcript = [];
-    let activeStreamType = 'cam'; // 'cam' or 'screen'
-    let lipInterval = null;
 
     // Streams & Refs
     let localStream = null;
     let screenStream = null;
     let peer = null;
     let socket = null;
-    let captureTimer = null;
     let lastAdminMessage = "";
     
     // Transcriptions
@@ -795,7 +789,12 @@
     }
 
     function escapeHTML(str) {
-      return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     // Auto-Submit Logic
@@ -978,42 +977,6 @@
       }
     }
 
-    // Screen snapshot capture and socket streaming
-    function sendSnapshot() {
-      if (!localStream) return;
-      const targetVideo = screenShareOn ? screenVideo : liveVideo;
-      
-      const canvas = document.getElementById('snapshotCanvas');
-      const ctx = canvas.getContext('2d');
-      const w = 400;
-      const h = Math.round((targetVideo.videoHeight / targetVideo.videoWidth) * w) || 300;
-      canvas.width = w;
-      canvas.height = h;
-
-      try {
-        ctx.drawImage(targetVideo, 0, 0, w, h);
-        const base64 = canvas.toDataURL('image/jpeg', 0.5);
-
-        // Send over WebSocket if connected
-        if (socket && socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({
-            type: 'preview',
-            previewType: activeStreamType,
-            image: base64
-          }));
-        }
-
-        // POST fallback REST sync
-        fetch(`/api/preview/${encodeURIComponent(sessionId)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image: base64, type: activeStreamType })
-        }).catch(() => {});
-      } catch (err) {
-        console.warn('Preview capture failed:', err);
-      }
-    }
-
     // Init Media Devices (Webcam)
     async function initMedia() {
       try {
@@ -1029,9 +992,6 @@
         peer = new Peer(`student-${sessionId}`);
         peer.on('open', id => console.log('PeerJS candidate registered:', id));
         peer.on('call', call => call.answer(localStream));
-
-        // Start snapshot timer
-        captureTimer = setInterval(sendSnapshot, 1500);
       } catch (err) {
         console.error("Error accessing webcam/microphone:", err);
         cameraOffLabel.textContent = "Camera Blocked";
@@ -1080,7 +1040,6 @@
         screenVideo.srcObject = null;
         screenVideo.style.display = 'none';
         screenShareOn = false;
-        activeStreamType = 'cam';
         toggleScreenBtn.textContent = '💻 Share Screen';
         toggleScreenBtn.classList.remove('active');
         toggleScreenBtn.style.background = '';
@@ -1091,7 +1050,6 @@
           screenVideo.srcObject = screenStream;
           screenVideo.style.display = 'block';
           screenShareOn = true;
-          activeStreamType = 'screen';
           
           toggleScreenBtn.textContent = 'Stop Share';
           toggleScreenBtn.style.background = 'var(--accent-primary)';
@@ -1107,7 +1065,6 @@
             screenVideo.srcObject = null;
             screenVideo.style.display = 'none';
             screenShareOn = false;
-            activeStreamType = 'cam';
             toggleScreenBtn.textContent = '💻 Share Screen';
             toggleScreenBtn.style.background = '';
             toggleScreenBtn.style.color = '';
@@ -1122,7 +1079,13 @@
     // Poll for Admin Takeover & Messages
     const takeoverPoll = setInterval(async () => {
       try {
-        const res = await fetch(`/api/interview/sync?sessionId=${sessionId}`);
+        const res = await fetch(`/api/interview/sync?sessionId=${encodeURIComponent(sessionId)}`);
+        if (res.status === 401 || res.status === 403) {
+          clearInterval(takeoverPoll);
+          localStorage.clear();
+          window.location.href = '/student_registration.html';
+          return;
+        }
         const data = await res.json();
         if (data.session) {
           if (data.session.status === 'completed') {
@@ -1158,6 +1121,11 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId })
         });
+        if (res.status === 401 || res.status === 403) {
+          localStorage.clear();
+          window.location.href = '/student_registration.html';
+          return;
+        }
         const data = await res.json();
         if (data.round) {
           const activeLvl = data.level || localStorage.getItem('selectedLevel') || '1';
@@ -1193,7 +1161,6 @@
       
       clearInterval(timerInterval);
       clearInterval(takeoverPoll);
-      if (captureTimer) clearInterval(captureTimer);
 
       questionText.textContent = "Generating your scorecard...";
       interviewerStateLabel.textContent = "Evaluating...";
@@ -1378,7 +1345,6 @@
       
       clearInterval(timerInterval);
       clearInterval(takeoverPoll);
-      if (captureTimer) clearInterval(captureTimer);
 
       questionText.textContent = "Disqualified. Saving state...";
       interviewerStateLabel.textContent = "Disqualified";

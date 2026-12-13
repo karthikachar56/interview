@@ -479,7 +479,14 @@
 
     // Load Stats
     fetch(`/api/student/sessions?srn=${encodeURIComponent(srn)}`)
-      .then(res => res.json())
+      .then(res => {
+        if (res.status === 401 || res.status === 403) {
+          localStorage.clear();
+          window.location.href = '/student_registration.html';
+          throw new Error('Unauthorized');
+        }
+        return res.json();
+      })
       .then(data => {
         document.getElementById('statsLoading').style.display = 'none';
         
@@ -527,7 +534,10 @@
     });
 
     // Logout inside Profile View
-    document.getElementById('logoutBtn').addEventListener('click', () => {
+    document.getElementById('logoutBtn').addEventListener('click', async () => {
+      try {
+        await fetch('/api/student/logout', { method: 'POST' });
+      } catch (e) {}
       localStorage.clear();
       window.location.href = '/index.html';
     });

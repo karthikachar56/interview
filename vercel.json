@@ -1,9 +1,63 @@
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
-  "rewrites": [
+  "functions": {
+    "api/index.js": {
+      "includeFiles": "admin_*.html"
+    }
+  },
+  "routes": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/index.js"
+      "src": "/(.*)",
+      "headers": {
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "SAMEORIGIN",
+        "X-XSS-Protection": "1; mode=block",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+        "Permissions-Policy": "camera=(self), microphone=(self), display-capture=(self)",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss: https:; frame-ancestors 'self';"
+      },
+      "continue": true
+    },
+    {
+      "src": "/api/(.*)",
+      "dest": "/api/index.js"
+    },
+    {
+      "src": "/server/(.*)",
+      "status": 403
+    },
+    {
+      "src": "/db/(.*)",
+      "status": 403
+    },
+    {
+      "src": "/node_modules/(.*)",
+      "status": 403
+    },
+    {
+      "src": "/tmp/(.*)",
+      "status": 403
+    },
+    {
+      "src": "/\\.(.*)",
+      "status": 403
+    },
+    {
+      "src": "/(.*)/\\.(.*)",
+      "status": 403
+    },
+    {
+      "src": "/(.*\\.(?:json|js|ts|py|md|yml|yaml|lock)|Dockerfile|docker-compose\\.yml)",
+      "status": 403
+    },
+    {
+      "src": "/admin_(?!login\\.html).*\\.html",
+      "dest": "/api/index.js"
+    },
+    {
+      "handle": "filesystem"
     }
   ]
 }

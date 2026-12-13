@@ -182,7 +182,12 @@
 
     async function checkReport() {
       try {
-        const res = await fetch(`/api/interview/sync?sessionId=${sessionId}`);
+        const res = await fetch(`/api/interview/sync?sessionId=${encodeURIComponent(sessionId)}`);
+        if (res.status === 401 || res.status === 403) {
+          clearInterval(pollInterval);
+          window.location.href = '/student_registration.html';
+          return;
+        }
         const data = await res.json();
         
         if (data.session) {
@@ -347,7 +352,12 @@
     }
 
     function escapeHTML(str) {
-      return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     // Action handlers
