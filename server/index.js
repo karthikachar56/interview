@@ -32,15 +32,21 @@ app.use((req, res, next) => {
   next();
 });
 
-// Lightweight In-Memory Rate Limiter
+// Lightweight Bounded In-Memory Rate Limiter (NAT-safe & memory-capped)
 const rateLimitMap = new Map();
-function rateLimit(keyPrefix, maxRequests, windowMs) {
+const MAX_RATE_LIMIT_ENTRIES = 100000;
+
+function rateLimit(keyPrefix, maxRequests, windowMs, keyResolver = null) {
   return (req, res, next) => {
-    const ip = req.ip || req.connection.remoteAddress || '127.0.0.1';
-    const key = `${keyPrefix}:${ip}`;
+    const resolved = keyResolver ? keyResolver(req) : (req.ip || req.connection.remoteAddress || '127.0.0.1');
+    const key = `${keyPrefix}:${resolved}`;
     const now = Date.now();
     let record = rateLimitMap.get(key);
     if (!record || now > record.resetTime) {
+      if (rateLimitMap.size >= MAX_RATE_LIMIT_ENTRIES) {
+        const oldestKey = rateLimitMap.keys().next().value;
+        rateLimitMap.delete(oldestKey);
+      }
       record = { count: 1, resetTime: now + windowMs };
       rateLimitMap.set(key, record);
       return next();
@@ -59,7 +65,39 @@ setInterval(() => {
   for (const [k, v] of rateLimitMap.entries()) {
     if (now > v.resetTime) rateLimitMap.delete(k);
   }
-}, 10 * 60 * 1000);
+}, 5 * 60 * 1000);
+
+// Bounded TTL Cache to absorb polling & read storms at 15,000+ concurrent users
+class TTLCache {
+  constructor(maxSize = 20000, defaultTtlMs = 8000) {
+    this.maxSize = maxSize;
+    this.defaultTtlMs = defaultTtlMs;
+    this.map = new Map();
+  }
+  get(key) {
+    const entry = this.map.get(key);
+    if (!entry) return undefined;
+    if (Date.now() > entry.expiresAt) {
+      this.map.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  }
+  set(key, value, ttlMs = this.defaultTtlMs) {
+    if (this.map.size >= this.maxSize && !this.map.has(key)) {
+      const oldestKey = this.map.keys().next().value;
+      this.map.delete(oldestKey);
+    }
+    this.map.set(key, { value, expiresAt: Date.now() + ttlMs });
+  }
+  delete(key) {
+    this.map.delete(key);
+  }
+}
+
+const sessionCache = new TTLCache(25000, 8000);
+const questionsCache = new TTLCache(10, 5 * 60 * 1000);
+const leaderboardCache = new TTLCache(5, 30 * 1000);
 
 // Authentication & Cryptographic Security Helpers
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
@@ -234,6 +272,7 @@ app.use((req, res, next) => {
     cleanPath.endsWith('.yml') ||
     cleanPath.endsWith('.yaml') ||
     cleanPath.endsWith('.lock') ||
+    cleanPath.endsWith('.conf') ||
     cleanPath.includes('dockerfile')
   ) {
     return res.status(403).json({ error: 'Forbidden: Direct access to source and configuration files is denied.' });
@@ -249,8 +288,17 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '8mb' }));
-app.use(express.static(path.join(__dirname, '..')));
+app.use(express.json({ limit: '2mb' }));
+app.use(express.static(path.join(__dirname, '..'), {
+  setHeaders: (res, filePath) => {
+    const normalized = filePath.replace(/\\/g, '/');
+    if (normalized.includes('/avatar_idle/') || normalized.includes('/avatar_speak/')) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } else if (/\.(css|jpeg|jpg|png|svg|ico)$/i.test(normalized)) {
+      res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+    }
+  }
+}));
 
 let cachedInstructions = null;
 
@@ -293,7 +341,10 @@ const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URI || 'mongodb:/
 const DB_NAME = 'ai_interview';
 const sessionsFallbackPath = path.join(__dirname, '..', 'db', 'fallback-sessions.json');
 let dbClient = null;
-let mongoUnavailable = false;
+let dbConnectPromise = null;
+let mongoRetryAt = 0;
+let indexesEnsured = false;
+let mongoUnavailable = process.env.USE_LOCAL_DB === 'true';
 let backupSessions = [];
 
 function loadFallback() {
@@ -307,11 +358,34 @@ function loadFallback() {
   }
 }
 
+let fallbackWritePending = false;
 async function saveSessionsFallback() {
+  if (fallbackWritePending) return;
+  fallbackWritePending = true;
   try {
     await fs.writeFile(sessionsFallbackPath, JSON.stringify(backupSessions, null, 2), 'utf8');
   } catch (err) {
     console.warn('Failed to save fallback sessions data', err);
+  } finally {
+    fallbackWritePending = false;
+  }
+}
+
+async function ensureDbIndexes(db) {
+  if (indexesEnsured) return;
+  indexesEnsured = true;
+  try {
+    const col = db.collection('interviewsessions');
+    await Promise.all([
+      col.createIndex({ sessionId: 1 }, { unique: true, background: true }),
+      col.createIndex({ srn: 1, status: 1, completedAt: -1 }, { background: true }),
+      col.createIndex({ usn: 1, status: 1, completedAt: -1 }, { background: true }),
+      col.createIndex({ srn: 1, startTime: -1 }, { background: true }),
+      col.createIndex({ updatedAt: -1 }, { background: true }),
+      col.createIndex({ status: 1, score: -1 }, { background: true })
+    ]);
+  } catch (err) {
+    console.warn('Index creation note:', err.message);
   }
 }
 
@@ -320,52 +394,77 @@ async function connectDb() {
     mongoUnavailable = true;
     return null;
   }
-  if (mongoUnavailable) return null;
-  if (dbClient) return dbClient;
+  if (dbClient) {
+    mongoUnavailable = false;
+    return dbClient;
+  }
+  if (Date.now() < mongoRetryAt) {
+    return null;
+  }
+  if (dbConnectPromise) {
+    return dbConnectPromise;
+  }
 
   const client = new MongoClient(MONGO_URI, {
-    serverSelectionTimeoutMS: 2000,
-    connectTimeoutMS: 2000,
-    socketTimeoutMS: 2000,
+    maxPoolSize: Number(process.env.MONGO_MAX_POOL_SIZE || 100),
+    minPoolSize: 5,
+    serverSelectionTimeoutMS: 5000,
+    connectTimeoutMS: 5000,
+    socketTimeoutMS: 10000,
+    retryWrites: true,
     family: 4,
   });
 
-  try {
-    await client.connect();
-    dbClient = client;
-    console.log('Connected to MongoDB');
-    return dbClient;
-  } catch (err) {
-    console.warn('MongoDB unavailable:', err.message);
-    console.warn('TIP: If deploying to Vercel, ensure you have whitelisted access from all IPs (0.0.0.0/0) in MongoDB Atlas, as Vercel uses dynamic IP addresses. Alternatively, set the environment variable USE_LOCAL_DB=true to run in local fallback mode.');
-    mongoUnavailable = true;
+  dbConnectPromise = (async () => {
     try {
-      await client.close();
-    } catch (cleanupErr) {
-      console.warn('Failed to close Mongo client after connect failure:', cleanupErr.message);
+      await client.connect();
+      dbClient = client;
+      mongoUnavailable = false;
+      mongoRetryAt = 0;
+      console.log('Connected to MongoDB');
+      void ensureDbIndexes(client.db(DB_NAME));
+      return dbClient;
+    } catch (err) {
+      console.warn('MongoDB unavailable (retrying in 10s):', err.message);
+      mongoUnavailable = true;
+      mongoRetryAt = Date.now() + 10000; // Circuit breaker: auto-recover after 10s
+      try {
+        await client.close();
+      } catch (cleanupErr) {
+        console.warn('Failed to close Mongo client after connect failure:', cleanupErr.message);
+      }
+      return null;
+    } finally {
+      dbConnectPromise = null;
     }
-    return null;
-  }
+  })();
+
+  return dbConnectPromise;
 }
 
 async function get10QuestionsForRoundAndLevel(round, level = 1) {
   const normalizedRound = String(round || 'Technical Round').trim();
-  let questionsObj = null;
+  let questionsObj = questionsCache.get('global_questions');
 
-  try {
-    if (mongoUnavailable) {
-      const fs = require('fs');
-      const questionsPath = path.join(__dirname, '..', 'db', 'fallback-questions.json');
-      questionsObj = JSON.parse(fs.readFileSync(questionsPath, 'utf8'));
-    } else {
-      const client = await connectDb();
-      if (client) {
-        const db = client.db(DB_NAME);
-        questionsObj = await db.collection('interviewquestions').findOne({ _id: 'global_questions' });
+  if (!questionsObj) {
+    try {
+      if (mongoUnavailable) {
+        const fsSync = require('fs');
+        const questionsPath = path.join(__dirname, '..', 'db', 'fallback-questions.json');
+        questionsObj = JSON.parse(fsSync.readFileSync(questionsPath, 'utf8'));
+      } else {
+        const client = await connectDb();
+        if (client) {
+          const db = client.db(DB_NAME);
+          questionsObj = await db.collection('interviewquestions').findOne({ _id: 'global_questions' });
+        }
       }
+      if (questionsObj) {
+        questionsCache.set('global_questions', questionsObj);
+      }
+    } catch (err) {
+      console.error('Failed to fetch questions from DB/fallback:', err);
     }
-  } catch (err) {
-    console.error('Failed to fetch questions from DB/fallback:', err);
   }
 
   if (!questionsObj) {
@@ -398,60 +497,142 @@ async function get10QuestionsForRoundAndLevel(round, level = 1) {
 
 
 
-async function generateContentWithRetry(promptConfig, maxRetries = 3, delayMs = 5000) {
+// AI Concurrency Semaphore & Circuit Breaker (prevents Gemini 429 cascade under heavy load)
+const AI_MAX_CONCURRENT = Number(process.env.AI_MAX_CONCURRENT || 15);
+const AI_MAX_QUEUE = Number(process.env.AI_MAX_QUEUE || 100);
+let aiActiveCount = 0;
+const aiWaitQueue = [];
+let aiCooldownUntil = 0;
+
+function acquireAiSlot(timeoutMs = 4000) {
+  if (Date.now() < aiCooldownUntil) {
+    return Promise.resolve(false);
+  }
+  if (aiActiveCount < AI_MAX_CONCURRENT) {
+    aiActiveCount++;
+    return Promise.resolve(true);
+  }
+  if (aiWaitQueue.length >= AI_MAX_QUEUE) {
+    return Promise.resolve(false);
+  }
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      const idx = aiWaitQueue.indexOf(grant);
+      if (idx !== -1) aiWaitQueue.splice(idx, 1);
+      resolve(false);
+    }, timeoutMs);
+    function grant() {
+      clearTimeout(timer);
+      aiActiveCount++;
+      resolve(true);
+    }
+    aiWaitQueue.push(grant);
+  });
+}
+
+function releaseAiSlot() {
+  aiActiveCount = Math.max(0, aiActiveCount - 1);
+  const next = aiWaitQueue.shift();
+  if (next) next();
+}
+
+function computeHeuristicMetrics(cleanAnswer, questionAsked) {
+  const lowerAnswer = cleanAnswer.toLowerCase();
+  const fillerWords = ['hi', 'hello', 'hey', 'ok', 'okay', 'yes', 'no', 'yeah', 'idk', 'pass', "don't know", 'dont know', 'skip', 'nothing', 'hm', 'hmm'];
+  const words = cleanAnswer.split(/\s+/).filter(w => w.length > 0);
+  const isTrivial = words.length <= 3 || fillerWords.includes(lowerAnswer);
+
+  if (isTrivial) {
+    return {
+      isTrivial: true,
+      metrics: {
+        confidence: 0,
+        vocabulary: 0,
+        answering: 0,
+        nervousness: 8,
+        faceExpression: 2,
+        questionUnderstand: 0,
+        answerScore: 0
+      }
+    };
+  }
+
+  const uniqueRatio = new Set(words.map(w => w.toLowerCase().replace(/[^a-z0-9]/g, ''))).size / Math.max(1, words.length);
+  const qWords = new Set(String(questionAsked || '').toLowerCase().split(/\W+/).filter(w => w.length > 3));
+  const aWords = new Set(lowerAnswer.split(/\W+/).filter(w => w.length > 3));
+  let overlap = 0;
+  for (const qw of qWords) {
+    if (aWords.has(qw)) overlap++;
+  }
+
+  const lengthScore = Math.min(10, Math.max(3, Math.round(words.length / 5)));
+  const vocabScore = Math.min(9, Math.max(4, Math.round(uniqueRatio * 9)));
+  const relevanceBonus = overlap > 0 ? 2 : 0;
+  const answerScore = Math.min(9, Math.max(3, Math.round((lengthScore + vocabScore) / 2) + (relevanceBonus > 0 ? 1 : 0)));
+
+  return {
+    isTrivial: false,
+    metrics: {
+      confidence: Math.min(9, Math.max(4, lengthScore)),
+      vocabulary: vocabScore,
+      answering: answerScore,
+      nervousness: words.length > 15 ? 3 : 5,
+      faceExpression: 6,
+      questionUnderstand: Math.min(9, Math.max(4, answerScore + relevanceBonus)),
+      answerScore
+    }
+  };
+}
+
+async function generateContentWithRetry(promptConfig, maxRetries = 3, delayMs = 3000) {
   let attempt = 0;
   while (attempt < maxRetries) {
+    const acquired = await acquireAiSlot(5000);
+    if (!acquired) {
+      throw new Error('AI concurrency queue saturated or cooling down');
+    }
     try {
       const response = await ai.models.generateContent(promptConfig);
       return response;
     } catch (err) {
       attempt++;
       const isRateLimit = err.message && (
-        err.message.includes('429') || 
-        err.message.toLowerCase().includes('quota') || 
-        err.message.toLowerCase().includes('rate limit') || 
+        err.message.includes('429') ||
+        err.message.toLowerCase().includes('quota') ||
+        err.message.toLowerCase().includes('rate limit') ||
         err.message.toLowerCase().includes('resource_exhausted')
       );
+      if (isRateLimit) {
+        aiCooldownUntil = Date.now() + 5000;
+      }
       if (isRateLimit && attempt < maxRetries) {
         console.warn(`Gemini API rate limited (429). Retrying attempt ${attempt}/${maxRetries} after ${delayMs}ms...`);
         await new Promise(resolve => setTimeout(resolve, delayMs));
-        delayMs *= 2; // exponential backoff
+        delayMs *= 2;
       } else {
         throw err;
       }
+    } finally {
+      releaseAiSlot();
     }
   }
 }
 
 async function evaluateAndCorrectResponse(sessionId, rawAnswer, questionAsked) {
   const cleanAnswer = (rawAnswer || '').trim();
-  const lowerAnswer = cleanAnswer.toLowerCase();
-  
-  // Trivial/filler detector: "hi", "hello", "yes", "no", "idk", "pass", "ok", or 3 words or fewer
-  const fillerWords = ['hi', 'hello', 'hey', 'ok', 'okay', 'yes', 'no', 'yeah', 'idk', 'pass', 'don\'t know', 'dont know', 'skip', 'nothing', 'hm', 'hmm'];
-  const words = cleanAnswer.split(/\s+/).filter(w => w.length > 0);
-  const isTrivial = words.length <= 3 || fillerWords.includes(lowerAnswer);
-
-  let defaultMetrics = {
-    confidence: isTrivial ? 0 : 4,
-    vocabulary: isTrivial ? 0 : 4,
-    answering: isTrivial ? 0 : 4,
-    nervousness: isTrivial ? 8 : 4,
-    faceExpression: isTrivial ? 2 : 5,
-    questionUnderstand: isTrivial ? 0 : 4,
-    answerScore: isTrivial ? 0 : 4
-  };
+  const heuristic = computeHeuristicMetrics(cleanAnswer, questionAsked);
+  const isTrivial = heuristic.isTrivial;
 
   let result = {
     correctedText: rawAnswer,
-    metrics: defaultMetrics
+    metrics: heuristic.metrics
   };
 
-  if (!process.env.GEMINI_API_KEY || !rawAnswer || cleanAnswer.length === 0) {
-    return result;
-  }
-
-  const prompt = `You are an expert, strict interview evaluator and speech-to-text transcription corrector.
+  const allowPerAnswerAi = process.env.ENABLE_PER_ANSWER_AI !== 'false';
+  if (!allowPerAnswerAi || !process.env.GEMINI_API_KEY || !rawAnswer || cleanAnswer.length === 0 || isTrivial) {
+    // Still persist metrics even when skipping AI call under high scale or trivial answers
+  } else {
+    const prompt = `You are an expert, strict interview evaluator and speech-to-text transcription corrector.
 Analyze this candidate response to the interview question.
 
 Context:
@@ -490,102 +671,113 @@ Respond ONLY with a valid JSON object in this exact format:
   }
 }`;
 
+    const slot = await acquireAiSlot(2500);
+    if (slot) {
+      try {
+        let parsed = {};
+        try {
+          const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: prompt,
+            config: { responseMimeType: "application/json" }
+          });
+          const raw = (response.text || '').trim();
+          const jsonMatch = raw.match(/\{[\s\S]*\}/);
+          parsed = JSON.parse(jsonMatch ? jsonMatch[0] : raw);
+        } catch (aiErr) {
+          if (aiErr.message && (aiErr.message.includes('429') || aiErr.message.toLowerCase().includes('quota'))) {
+            aiCooldownUntil = Date.now() + 8000;
+          }
+          console.warn("evaluateAndCorrectResponse AI/Parse error (using heuristic fallback):", aiErr.message);
+        }
+
+        if (parsed.correctedText) {
+          result.correctedText = parsed.correctedText;
+        }
+
+        if (parsed.metrics) {
+          const fallbackVal = 4;
+          const getMetric = (val) => (val === undefined || val === null || isNaN(Number(val))) ? fallbackVal : Number(val);
+
+          let answerScoreVal = Math.min(10, Math.max(0, getMetric(parsed.metrics.answerScore)));
+          let answeringVal = Math.min(10, Math.max(0, getMetric(parsed.metrics.answering)));
+          let vocabVal = Math.min(10, Math.max(0, getMetric(parsed.metrics.vocabulary)));
+          let confidenceVal = Math.min(10, Math.max(0, getMetric(parsed.metrics.confidence)));
+          let qUnderstandVal = Math.min(10, Math.max(0, getMetric(parsed.metrics.questionUnderstand)));
+
+          result.metrics = {
+            confidence: confidenceVal,
+            vocabulary: vocabVal,
+            answering: answeringVal,
+            nervousness: Math.min(10, Math.max(0, getMetric(parsed.metrics.nervousness))),
+            faceExpression: Math.min(10, Math.max(0, getMetric(parsed.metrics.faceExpression))),
+            questionUnderstand: qUnderstandVal,
+            answerScore: answerScoreVal
+          };
+        }
+      } finally {
+        releaseAiSlot();
+      }
+    }
+  }
+
   try {
-    let parsed = {};
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt,
-        config: { responseMimeType: "application/json" }
-      });
-      const raw = (response.text || '').trim();
-      const jsonMatch = raw.match(/\{[\s\S]*\}/);
-      parsed = JSON.parse(jsonMatch ? jsonMatch[0] : raw);
-    } catch (aiErr) {
-      console.warn("evaluateAndCorrectResponse AI/Parse error (will fallback to defaults):", aiErr.message);
-    }
-
-    if (parsed.correctedText) {
-      result.correctedText = parsed.correctedText;
-    }
-
-    if (parsed.metrics) {
-      const fallbackVal = isTrivial ? 0 : 4;
-      const getMetric = (val) => (val === undefined || val === null || isNaN(Number(val))) ? fallbackVal : Number(val);
-      
-      let answerScoreVal = isTrivial ? 0 : Math.min(10, Math.max(0, getMetric(parsed.metrics.answerScore)));
-      let answeringVal = isTrivial ? 0 : Math.min(10, Math.max(0, getMetric(parsed.metrics.answering)));
-      let vocabVal = isTrivial ? 0 : Math.min(10, Math.max(0, getMetric(parsed.metrics.vocabulary)));
-      let confidenceVal = isTrivial ? 0 : Math.min(10, Math.max(0, getMetric(parsed.metrics.confidence)));
-      let qUnderstandVal = isTrivial ? 0 : Math.min(10, Math.max(0, getMetric(parsed.metrics.questionUnderstand)));
-
-      result.metrics = {
-        confidence: confidenceVal,
-        vocabulary: vocabVal,
-        answering: answeringVal,
-        nervousness: Math.min(10, Math.max(0, getMetric(parsed.metrics.nervousness))),
-        faceExpression: Math.min(10, Math.max(0, getMetric(parsed.metrics.faceExpression))),
-        questionUnderstand: qUnderstandVal,
-        answerScore: answerScoreVal
-      };
-    }
-
-    // Now, save both correctedText and metrics to the DB/fallback session
     const calculateAverages = (history) => {
-      const count = history.length;
+      const count = Math.max(1, history.length);
       return {
-        confidence: Math.round(history.reduce((a, b) => a + b.confidence, 0) / count),
-        vocabulary: Math.round(history.reduce((a, b) => a + b.vocabulary, 0) / count),
-        answering: Math.round(history.reduce((a, b) => a + b.answering, 0) / count),
-        nervousness: Math.round(history.reduce((a, b) => a + b.nervousness, 0) / count),
-        faceExpression: Math.round(history.reduce((a, b) => a + b.faceExpression, 0) / count),
-        questionUnderstand: Math.round(history.reduce((a, b) => a + b.questionUnderstand, 0) / count)
+        confidence: Math.round(history.reduce((a, b) => a + (b.confidence || 0), 0) / count),
+        vocabulary: Math.round(history.reduce((a, b) => a + (b.vocabulary || 0), 0) / count),
+        answering: Math.round(history.reduce((a, b) => a + (b.answering || 0), 0) / count),
+        nervousness: Math.round(history.reduce((a, b) => a + (b.nervousness || 0), 0) / count),
+        faceExpression: Math.round(history.reduce((a, b) => a + (b.faceExpression || 0), 0) / count),
+        questionUnderstand: Math.round(history.reduce((a, b) => a + (b.questionUnderstand || 0), 0) / count)
       };
     };
 
     if (mongoUnavailable) {
       let session = backupSessions.find(s => s.sessionId === sessionId);
       if (session) {
-        // 1. Correct the transcript
         if (Array.isArray(session.transcript)) {
           const msg = session.transcript.find(m => m.role === 'student' && m.text === rawAnswer);
           if (msg) msg.text = result.correctedText;
         }
-        // 2. Add metrics
         if (!session.vallyMetricsHistory) session.vallyMetricsHistory = [];
         session.vallyMetricsHistory.push(result.metrics);
         session.vallyMetrics = calculateAverages(session.vallyMetricsHistory);
+        sessionCache.delete(sessionId);
         await saveSessionsFallback();
       }
     } else {
       const client = await connectDb();
       if (client) {
         const db = client.db(DB_NAME);
-        const session = await db.collection('interviewsessions').findOne({ sessionId });
+        await db.collection('interviewsessions').updateOne(
+          { sessionId },
+          {
+            $push: { vallyMetricsHistory: result.metrics },
+            $set: { updatedAt: new Date() }
+          }
+        );
+        const session = await db.collection('interviewsessions').findOne(
+          { sessionId },
+          { projection: { vallyMetricsHistory: 1, transcript: 1 } }
+        );
         if (session) {
-          const updates = {};
-          // 1. Correct the transcript
-          if (Array.isArray(session.transcript)) {
+          const updates = {
+            vallyMetrics: calculateAverages(session.vallyMetricsHistory || [result.metrics])
+          };
+          if (result.correctedText !== rawAnswer && Array.isArray(session.transcript)) {
             const msg = session.transcript.find(m => m.role === 'student' && m.text === rawAnswer);
             if (msg) {
               msg.text = result.correctedText;
               updates.transcript = session.transcript;
             }
           }
-          // 2. Add metrics
-          const history = session.vallyMetricsHistory || [];
-          history.push(result.metrics);
-          updates.vallyMetricsHistory = history;
-          updates.vallyMetrics = calculateAverages(history);
-
-          await db.collection('interviewsessions').updateOne(
-            { sessionId },
-            { $set: updates }
-          );
+          await db.collection('interviewsessions').updateOne({ sessionId }, { $set: updates });
         }
+        sessionCache.delete(sessionId);
       }
     }
-
   } catch (err) {
     console.error("evaluateAndCorrectResponse save error:", err);
   }
@@ -775,6 +967,8 @@ Provide exactly 2-3 key strengths and exactly 2-3 key improvements based on the 
         await saveSessionsFallback();
       }
     }
+    sessionCache.delete(sessionId);
+    leaderboardCache.delete('top25');
     console.log(`Background evaluation completed successfully for session ${sessionId}`);
   } catch (backgroundErr) {
     console.error(`Error in runBackgroundEvaluation for session ${sessionId}:`, backgroundErr);
@@ -783,15 +977,23 @@ Provide exactly 2-3 key strengths and exactly 2-3 key improvements based on the 
 
 async function findSessionById(sessionId) {
   if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
+  const cached = sessionCache.get(sessionId);
+  if (cached) return cached;
+
+  let session = null;
   if (mongoUnavailable) {
-    return backupSessions.find(s => s.sessionId === sessionId) || null;
+    session = backupSessions.find(s => s.sessionId === sessionId) || null;
+  } else {
+    const client = await connectDb();
+    if (client) {
+      const db = client.db(DB_NAME);
+      session = await db.collection('interviewsessions').findOne({ sessionId });
+    } else {
+      session = backupSessions.find(s => s.sessionId === sessionId) || null;
+    }
   }
-  const client = await connectDb();
-  if (client) {
-    const db = client.db(DB_NAME);
-    return await db.collection('interviewsessions').findOne({ sessionId });
-  }
-  return backupSessions.find(s => s.sessionId === sessionId) || null;
+  if (session) sessionCache.set(sessionId, session);
+  return session;
 }
 
 async function authorizeSessionAccess(req, sessionId) {
@@ -821,6 +1023,17 @@ async function startServer() {
   loadFallback();
   console.log(`Loaded fallback sessions: ${backupSessions.length}`);
 
+  // Healthcheck for load balancers & orchestrators
+  app.get('/api/health', async (req, res) => {
+    const client = await connectDb();
+    res.json({
+      ok: true,
+      pid: process.pid,
+      db: client ? 'mongodb' : 'fallback',
+      uptimeSeconds: Math.round(process.uptime())
+    });
+  });
+
   // Admin Endpoints
   app.post('/api/admin/login', rateLimit('admin-login', 5, 5 * 60 * 1000), (req, res) => {
     const { password } = req.body;
@@ -843,19 +1056,46 @@ async function startServer() {
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
+    const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 100));
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const skip = (page - 1) * limit;
+
     try {
       if (mongoUnavailable) {
-        return res.json({ sessions: backupSessions.map(sanitizeSession) });
+        const sliced = backupSessions.slice(skip, skip + limit).map(s => {
+          const clean = sanitizeSession(s);
+          delete clean.transcript;
+          delete clean.selectedQuestions;
+          delete clean.vallyMetricsHistory;
+          return clean;
+        });
+        return res.json({ sessions: sliced, page, limit, total: backupSessions.length });
       }
 
       const client = await connectDb();
       if (client) {
         const db = client.db(DB_NAME);
-        const sessions = await db.collection('interviewsessions').find().sort({ updatedAt: -1 }).toArray();
-        return res.json({ sessions: sessions.map(sanitizeSession) });
+        const col = db.collection('interviewsessions');
+        const sessions = await col
+          .find({}, {
+            projection: {
+              transcript: 0,
+              selectedQuestions: 0,
+              vallyMetricsHistory: 0,
+              password: 0,
+              passwordHash: 0,
+              passwordSalt: 0
+            }
+          })
+          .sort({ updatedAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray();
+        return res.json({ sessions, page, limit });
       }
 
-      res.json({ sessions: backupSessions.map(sanitizeSession) });
+      const sliced = backupSessions.slice(skip, skip + limit).map(sanitizeSession);
+      res.json({ sessions: sliced, page, limit });
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Failed to fetch sessions' });
@@ -1012,8 +1252,8 @@ async function startServer() {
     }
   });
 
-  // candidate login/register
-  app.post('/api/student/register', rateLimit('student-register', 15, 5 * 60 * 1000), async (req, res) => {
+  // candidate login/register (campus NAT-safe limits: high IP ceiling + per-SRN protection)
+  app.post('/api/student/register', rateLimit('student-register-ip', Number(process.env.REGISTER_RATE_LIMIT_MAX || 2000), 5 * 60 * 1000), async (req, res) => {
     const { studentName, srn, usn, college, branch, year, password } = req.body;
     if (typeof studentName !== 'string' || (!srn && !usn)) {
       return res.status(400).json({ error: "Missing required fields" });
@@ -1135,8 +1375,11 @@ async function startServer() {
     }
   });
 
-  // student login lookup by SRN and Password
-  app.post('/api/student/login', rateLimit('student-login', 15, 5 * 60 * 1000), async (req, res) => {
+  // student login lookup by SRN and Password (keyed per SRN to allow 15,000 students on shared campus NAT)
+  app.post(
+    '/api/student/login',
+    rateLimit('student-login-srn', 15, 5 * 60 * 1000, req => String(req.body?.srn || req.ip || 'unknown').trim().toUpperCase()),
+    async (req, res) => {
     const { srn, password } = req.body;
     const finalSrn = typeof srn === 'string' ? srn.trim().toUpperCase() : '';
     if (!finalSrn) return res.status(400).json({ error: "SRN is required for login" });
@@ -1242,7 +1485,7 @@ async function startServer() {
   });
 
   // check if SRN is already registered
-  app.get('/api/student/check-srn', rateLimit('student-check-srn', 30, 5 * 60 * 1000), async (req, res) => {
+  app.get('/api/student/check-srn', rateLimit('student-check-srn', 2000, 5 * 60 * 1000), async (req, res) => {
     const srn = req.query.srn;
     const finalSrn = typeof srn === 'string' ? srn.trim().toUpperCase() : '';
     if (!finalSrn) return res.status(400).json({ error: "Missing srn" });
@@ -1423,6 +1666,7 @@ async function startServer() {
           await db.collection('interviewsessions').updateOne({ sessionId }, { $set: { selectedQuestions: questions, level } });
         }
       }
+      sessionCache.delete(sessionId);
 
       res.json({ question: questions[0], round, level, selectedQuestions: questions });
     } catch (err) {
@@ -1465,7 +1709,10 @@ async function startServer() {
   });
 
   // interview evaluate (async background metrics evaluation & AI transcription correction)
-  app.post('/api/interview/evaluate', rateLimit('interview-eval', 30, 60 * 1000), async (req, res) => {
+  app.post(
+    '/api/interview/evaluate',
+    rateLimit('interview-eval-session', 30, 60 * 1000, req => String(req.body?.sessionId || req.ip || 'unknown')),
+    async (req, res) => {
     try {
       const { sessionId, answer, question } = req.body;
       if (!sessionId || typeof answer !== 'string' || !answer.trim()) {
@@ -1563,6 +1810,7 @@ async function startServer() {
       if (mongoUnavailable) {
         const session = backupSessions.find(s => s.sessionId === sessionId);
         Object.assign(session, updates);
+        sessionCache.set(sessionId, session);
         await saveSessionsFallback();
         return res.json({ success: true, session: sanitizeSession(session) });
       }
@@ -1572,11 +1820,13 @@ async function startServer() {
         const db = client.db(DB_NAME);
         await db.collection('interviewsessions').updateOne({ sessionId }, { $set: updates });
         const updated = await db.collection('interviewsessions').findOne({ sessionId });
+        if (updated) sessionCache.set(sessionId, updated);
         return res.json({ success: true, session: sanitizeSession(updated) });
       }
 
       const session = backupSessions.find(s => s.sessionId === sessionId);
       Object.assign(session, updates);
+      sessionCache.set(sessionId, session);
       await saveSessionsFallback();
       res.json({ success: true, session: sanitizeSession(session) });
     } catch (err) {
@@ -1585,9 +1835,14 @@ async function startServer() {
     }
   });
 
-  // leaderboard
+  // leaderboard (30s TTL cached to prevent aggregation storms at 15,000+ users)
   app.get('/api/leaderboard', async (req, res) => {
     try {
+      const cachedLeaderboard = leaderboardCache.get('top25');
+      if (cachedLeaderboard) {
+        return res.json({ leaderboard: cachedLeaderboard });
+      }
+
       const getAggregatedFallback = () => {
         const completed = backupSessions.filter(s => s.status === 'completed' && s.score !== undefined);
         const map = new Map();
@@ -1616,7 +1871,9 @@ async function startServer() {
       };
 
       if (mongoUnavailable) {
-        return res.json({ leaderboard: getAggregatedFallback() });
+        const lb = getAggregatedFallback();
+        leaderboardCache.set('top25', lb);
+        return res.json({ leaderboard: lb });
       }
 
       const client = await connectDb();
@@ -1645,17 +1902,20 @@ async function startServer() {
               completedAt: 1
           }}
         ]).toArray();
+        leaderboardCache.set('top25', items);
         return res.json({ leaderboard: items });
       }
 
-      res.json({ leaderboard: getAggregatedFallback() });
+      const lb = getAggregatedFallback();
+      leaderboardCache.set('top25', lb);
+      res.json({ leaderboard: lb });
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Failed to fetch leaderboard' });
     }
   });
 
-  // interview complete (Gemini Evaluation)
+  // interview complete (Gemini Evaluation with Vercel waitUntil support)
   app.post('/api/interview/complete', async (req, res) => {
     try {
       const { sessionId, transcript, vallyMetricsHistory } = req.body;
@@ -1670,8 +1930,16 @@ async function startServer() {
       // Send immediate success response to client so navigation transitions instantly
       res.json({ success: true, message: "Evaluation initiated in the background." });
 
-      // Run evaluation asynchronously in the background
-      void runBackgroundEvaluation(sessionId, transcript, vallyMetricsHistory);
+      // Run evaluation asynchronously in the background (keep alive on Vercel via waitUntil if available)
+      const evalPromise = runBackgroundEvaluation(sessionId, transcript, vallyMetricsHistory);
+      try {
+        const { waitUntil } = require('@vercel/functions');
+        if (typeof waitUntil === 'function') {
+          waitUntil(evalPromise);
+          return;
+        }
+      } catch {}
+      void evalPromise;
     } catch (err) {
       console.error('Error starting complete interview request:', err);
       if (!res.headersSent) {
@@ -1682,6 +1950,9 @@ async function startServer() {
 
   const PORT = process.env.PORT || 3000;
   const server = http.createServer(app);
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 30000;
   const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
 
   wss.on('connection', (ws, req) => {

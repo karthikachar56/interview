@@ -6,7 +6,7 @@ require('dotenv').config();
 require('dotenv').config({ path: path.join(__dirname, '..', '.env.local') });
 const { MongoClient } = require('mongodb');
 
-const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017';
+const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URI || 'mongodb://localhost:27017';
 const DB_NAME = 'ai_interview';
 
 async function run() {
@@ -20,27 +20,21 @@ async function run() {
     const collections = await db.listCollections().toArray();
     const names = collections.map(c => c.name);
 
-    if (!names.includes('users')) await db.createCollection('users');
-    if (!names.includes('interviews')) await db.createCollection('interviews');
-    if (!names.includes('sessions')) await db.createCollection('sessions');
-    if (!names.includes('entrances')) await db.createCollection('entrances');
     if (!names.includes('interviewsessions')) await db.createCollection('interviewsessions');
     if (!names.includes('interviewquestions')) await db.createCollection('interviewquestions');
+    if (!names.includes('aiconfigs')) await db.createCollection('aiconfigs');
 
-    console.log('Collections ensured: users, interviews, sessions, entrances, interviewsessions, interviewquestions');
+    console.log('Collections ensured: interviewsessions, interviewquestions, aiconfigs');
 
-    // Indexes
-    await db.collection('users').createIndex({ email: 1 }, { unique: true, sparse: true });
-    await db.collection('interviews').createIndex({ interviewerId: 1 });
-    await db.collection('sessions').createIndex({ interviewId: 1 });
-    await db.collection('entrances').createIndex({ branch: 1, field: 1 });
+    // High-concurrency indexes for 15,000+ simultaneous users
+    await db.collection('interviewsessions').createIndex({ sessionId: 1 }, { unique: true });
+    await db.collection('interviewsessions').createIndex({ srn: 1, status: 1, completedAt: -1 });
+    await db.collection('interviewsessions').createIndex({ usn: 1, status: 1, completedAt: -1 });
+    await db.collection('interviewsessions').createIndex({ srn: 1, startTime: -1 });
+    await db.collection('interviewsessions').createIndex({ updatedAt: -1 });
+    await db.collection('interviewsessions').createIndex({ status: 1, score: -1 });
 
-    console.log('Indexes created');
-
-    // Insert sample document into entrances (optional)
-    const sample = { branch: 'Computer Science', field: 'Frontend Development', createdAt: new Date() };
-    await db.collection('entrances').insertOne(sample);
-    console.log('Inserted sample entrance document');
+    console.log('Production indexes created');
 
     // Seed interview questions
     const fs = require('fs');

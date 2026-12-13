@@ -198,7 +198,7 @@
     let wordLipSyncTimer = null;        // per-word mouth-open timer for exact lip sync
     let maxLoadedFrame = 9;             // tracks the highest contiguously loaded frame index
     let mouthOffset = 0;                // offset to sync mouth cycle phase to start of words
-    const TOTAL_FRAMES = 300;
+    const TOTAL_FRAMES = 60;
     const FRAME_INTERVAL_MS = 33; // ~30fps
     const transcriptBox = document.getElementById('transcriptBox');
     const transcriptEnd = document.getElementById('transcriptEnd');
@@ -671,7 +671,7 @@
       }
     }
 
-    const PRELOAD_COUNT = 300; // Preload all 300 frames in background to run animation 100% locally from cache
+    const PRELOAD_COUNT = 60; // Preload 60 frames (2 seamless 30-frame cycles, ~80% less bandwidth)
 
     // Preload first 300 idle and 300 speak frames into Image objects
     function preloadAvatarFrames() {
@@ -988,10 +988,17 @@
         liveVideo.style.display = 'block';
         cameraOffLabel.style.display = 'none';
 
-        // Connect PeerJS
-        peer = new Peer(`student-${sessionId}`);
-        peer.on('open', id => console.log('PeerJS candidate registered:', id));
-        peer.on('call', call => call.answer(localStream));
+        // Connect PeerJS (non-blocking if external signaling broker is saturated)
+        try {
+          if (typeof Peer !== 'undefined') {
+            peer = new Peer(`student-${sessionId}`);
+            peer.on('open', id => console.log('PeerJS candidate registered:', id));
+            peer.on('call', call => call.answer(localStream));
+            peer.on('error', err => console.warn('PeerJS non-fatal warning:', err?.type || err?.message));
+          }
+        } catch (peerErr) {
+          console.warn('PeerJS init skipped:', peerErr);
+        }
       } catch (err) {
         console.error("Error accessing webcam/microphone:", err);
         cameraOffLabel.textContent = "Camera Blocked";
@@ -1111,7 +1118,7 @@
       } catch (err) {
         console.warn("Poll failed:", err);
       }
-    }, 3000);
+    }, 10000);
 
     // Initial load
     async function startInterview() {

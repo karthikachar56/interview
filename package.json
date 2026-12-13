@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "init-db": "node db/init-mongo.js",
-    "start": "node server/index.js"
+    "start": "node server/index.js",
+    "start:cluster": "node server/cluster.js"
   },
   "dependencies": {
     "@google/genai": "^2.8.0",

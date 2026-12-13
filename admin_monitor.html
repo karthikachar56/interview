@@ -534,11 +534,11 @@
     let preloadedSpeak = [];
     let avatarAnimInterval = null;
     let currentFrameIndex = 0;
-    const TOTAL_FRAMES = 300;
+    const TOTAL_FRAMES = 60;
     const FRAME_INTERVAL_MS = 33; // ~30fps
     let currentAvatarMode = 'idle';
 
-    const PRELOAD_COUNT = 300; // Preload all 300 frames in background to run animation 100% locally from cache
+    const PRELOAD_COUNT = 60; // 2 full seamless 30-frame cycles (~80% less bandwidth)
 
     // Preload first 300 idle and 300 speak frames into Image objects
     function preloadAvatarFrames() {
@@ -732,7 +732,7 @@
     }).catch(() => {
       preloadAvatarFrames();
     });
-    setInterval(pollSync, 3000);
+    setInterval(pollSync, 6000);
   </script>
 </body>
 </html>
